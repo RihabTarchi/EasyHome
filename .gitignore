@@ -12,6 +12,9 @@ target/
 *.iws
 *.iml
 *.ipr
+.idea/
+out/
+activemq-data/
 
 ### Eclipse ###
 .apt_generated
