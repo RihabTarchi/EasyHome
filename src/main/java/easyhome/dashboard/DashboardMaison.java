@@ -48,7 +48,15 @@ public class DashboardMaison extends JFrame {
             };
     private final JTable tableMesures = new JTable(modeleMesures);
     private final JTable tableRegles = new JTable(modeleRegles);
+    private final DefaultTableModel modeleMeteo =
+            new DefaultTableModel(new String[]{"Mesure", "Valeur", "Statut"}, 0) {
+                private static final long serialVersionUID = 1L;
+                @Override public boolean isCellEditable(int r, int c) { return false; }
+            };
+    private final JTable tableMeteo = new JTable(modeleMeteo);
     private final JTextArea zoneJournal = new JTextArea();
+    private final JTextArea zoneEvenements = new JTextArea();   // evenements recus par JMS
+    private volatile AbonneEvenements abonne;
     private final JCheckBox caseAuto = new JCheckBox("Mode automatique", true);
     private final JLabel etat = new JLabel("Connexion...");
     private final JPanel panneauAppareils = new JPanel(new GridLayout(0, 1, 6, 6));
@@ -71,6 +79,7 @@ public class DashboardMaison extends JFrame {
         super("EasyHome - Tableau de bord");
         this.hote = hote;
         construireInterface();
+        connecterJms();
         pool.scheduleWithFixedDelay(this::rafraichir, 0, 1, TimeUnit.SECONDS);
     }
 
@@ -104,14 +113,24 @@ public class DashboardMaison extends JFrame {
             @Override
             public Component getTableCellRendererComponent(JTable t, Object v, boolean sel, boolean foc, int r, int c) {
                 Component comp = super.getTableCellRendererComponent(t, v, sel, foc, r, c);
-                boolean horsLigne = "HORS LIGNE".equals(t.getValueAt(r, 3));
-                comp.setForeground(horsLigne ? Color.GRAY : Color.BLACK);
+                boolean horsLigne = "HORS LIGNE".equals(t.getValueAt(r, t.getColumnCount() - 1));                comp.setForeground(horsLigne ? Color.GRAY : Color.BLACK);
                 return comp;
             }
         });
-        JPanel gauche = new JPanel(new BorderLayout());
-        gauche.setBorder(BorderFactory.createTitledBorder("Capteurs (reception UDP)"));
-        gauche.add(new JScrollPane(tableMesures), BorderLayout.CENTER);
+        JPanel capteurs = new JPanel(new BorderLayout());
+        capteurs.setBorder(BorderFactory.createTitledBorder("Capteurs de la maison (reception UDP)"));
+        capteurs.add(new JScrollPane(tableMesures), BorderLayout.CENTER);
+
+        // Cadre de la meteo exterieure (donnees de l'API Open-Meteo, recues en UDP avec le lieu "exterieur")
+        tableMeteo.setRowHeight(22);
+        tableMeteo.setDefaultRenderer(Object.class, tableMesures.getDefaultRenderer(Object.class));
+        JPanel meteo = new JPanel(new BorderLayout());
+        meteo.setBorder(BorderFactory.createTitledBorder("Meteo exterieure (API Open-Meteo)"));
+        meteo.add(new JScrollPane(tableMeteo), BorderLayout.CENTER);
+
+        JPanel gauche = new JPanel(new GridLayout(2, 1, 0, 8));
+        gauche.add(capteurs);
+        gauche.add(meteo);
 
         panneauAppareils.setBorder(BorderFactory.createEmptyBorder(4, 4, 4, 4));
         JPanel droiteAppareils = new JPanel(new BorderLayout());
@@ -129,6 +148,9 @@ public class DashboardMaison extends JFrame {
         zoneJournal.setEditable(false);
         zoneJournal.setFont(new Font(Font.MONOSPACED, Font.PLAIN, 12));
         onglets.addTab("Journal", new JScrollPane(zoneJournal));
+        zoneEvenements.setEditable(false);
+        zoneEvenements.setFont(new Font(Font.MONOSPACED, Font.PLAIN, 12));
+        onglets.addTab("Evenements en direct (JMS)", new JScrollPane(zoneEvenements));
         onglets.setPreferredSize(new Dimension(0, 250));
         add(onglets, BorderLayout.SOUTH);
     }
@@ -201,7 +223,7 @@ public class DashboardMaison extends JFrame {
         try {
             champSeuil.commitEdit();
         } catch (java.text.ParseException ex) {
-            // on garde la derniere valeur valide
+
         }
         return new Regle((String) choixCapteur.getSelectedItem(),
                 (String) choixOperateur.getSelectedItem(),
@@ -218,7 +240,6 @@ public class DashboardMaison extends JFrame {
         choixAction.setSelectedItem(r.isAllumer() ? "ALLUMER" : "ETEINDRE");
     }
 
-    /** Cree un bouton ON/OFF par appareil trouve dans le Registry. */
     private void construireBoutonsAppareils() {
         panneauAppareils.removeAll();
         boutons.clear();
@@ -307,11 +328,15 @@ public class DashboardMaison extends JFrame {
             caseAuto.setSelected(auto);
 
             modeleMesures.setRowCount(0);
+            modeleMeteo.setRowCount(0);
             for (Mesure m : mesures) {
-                modeleMesures.addRow(new Object[]{
-                        m.getType(), m.getLieu(),
-                        String.format(Locale.US, "%.1f %s", m.getValeur(), Constantes.unite(m.getType())),
-                        m.isHorsLigne() ? "HORS LIGNE" : "en ligne"});
+                String valeur = String.format(Locale.US, "%.1f %s", m.getValeur(), Constantes.unite(m.getType()));
+                String statut = m.isHorsLigne() ? "HORS LIGNE" : "en ligne";
+                if (Constantes.LIEU_EXTERIEUR.equals(m.getLieu())) {
+                    modeleMeteo.addRow(new Object[]{libelleMeteo(m.getType()), valeur, statut});
+                } else {
+                    modeleMesures.addRow(new Object[]{m.getType(), m.getLieu(), valeur, statut});
+                }
             }
 
             String signature = regles.toString();
@@ -347,6 +372,35 @@ public class DashboardMaison extends JFrame {
             }
         } finally {
             majEnCours = false;
+        }
+    }
+
+    private void connecterJms() {
+        pool.execute(() -> {
+            try {
+                AbonneEvenements a = new AbonneEvenements(texte -> SwingUtilities.invokeLater(() -> {
+                    zoneEvenements.append(texte + "\n");
+                    zoneEvenements.setCaretPosition(zoneEvenements.getDocument().getLength());
+                }));
+                a.demarrer();
+                abonne = a;
+                SwingUtilities.invokeLater(() ->
+                        zoneEvenements.append("[JMS] abonne au Topic " + Constantes.NOM_TOPIC + "\n"));
+            } catch (Exception e) {
+                SwingUtilities.invokeLater(() ->
+                        zoneEvenements.append("[JMS] broker injoignable, nouvel essai dans 5 s...\n"));
+                pool.schedule(this::connecterJms, 5, TimeUnit.SECONDS);
+            }
+        });
+    }
+    private static String libelleMeteo(String type) {
+        switch (type) {
+            case Constantes.TEMPERATURE:   return "Temperature";
+            case Constantes.HUMIDITE:      return "Humidite";
+            case Constantes.NUAGES:        return "Nuages";
+            case Constantes.VENT:          return "Vent";
+            case Constantes.PRECIPITATION: return "Precipitation";
+            default:                       return type;
         }
     }
 
